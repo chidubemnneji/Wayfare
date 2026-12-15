@@ -14,11 +14,12 @@ The baseline builds a route by insertion and then hands out nights greedily:
 5. Repeatedly insert the optional candidate and position that raise group
    utility the most, until no insertion helps.
 
-For a fixed route, :func:`_evaluate` picks a leg for each hop (fewest day-slots,
-then lowest fare, switching hops to overnight or long legs only when the stops
-cannot hold all the nights), gives each stop its minimum (or locked) nights, and
-spends the remaining nights one at a time on the stop with the highest marginal
-group utility that the tightest budget still allows.
+For a fixed route, :func:`_evaluate` tries two leg choices, fastest (fewest
+day-slots, then lowest fare) and cheapest, each adjusted so the stops can hold
+the nights that are left. For each, it gives every stop its minimum (or locked)
+nights and spends the remaining nights one at a time on the stop with the
+highest marginal group utility that the tightest budget still allows. The
+better of the two plans wins.
 
 This is a baseline, not an optimiser: it never backtracks, so it can report
 ``infeasible`` for briefs that do have a solution. Every itinerary it does
@@ -189,23 +190,37 @@ def _night_bounds(ctx: _Context, route: tuple[str, ...]) -> tuple[int, int]:
     return lo, hi
 
 
-def _choose_legs(ctx: _Context, route: tuple[str, ...]) -> list[Leg] | None:
-    """Pick one leg per hop. Prefer legs that cost no day-slot; switch to day-costing
-    legs (cheapest switch first) only when the stops cannot absorb the nights otherwise."""
+def _choose_legs(ctx: _Context, route: tuple[str, ...], *, cheap: bool = False) -> list[Leg] | None:
+    """Pick one leg per hop, or None if a hop has no allowed leg.
+
+    The fast strategy prefers legs that cost no day-slot; the cheap strategy
+    prefers the lowest fare. Either way, hops are then switched (cheapest switch
+    first) between day-costing and same-day legs until the stops can hold the
+    nights that are left, where that is possible.
+    """
     options = [ctx.leg_options(x, y) for x, y in zip(route, route[1:])]
     if any(not o for o in options):
         return None
-    legs = [o[0] for o in options]
-    _, hi = _night_bounds(ctx, route)
-    surplus = ctx.brief.days - sum(leg.day_cost for leg in legs) - hi
-    if surplus > 0:
-        switches: list[tuple[int, int, Leg]] = []
-        for i, o in enumerate(options):
-            slow = [leg for leg in o if leg.day_cost == 1]
-            if legs[i].day_cost == 0 and slow:
-                switches.append((slow[0].cost - legs[i].cost, i, slow[0]))
-        for _, i, slow_leg in sorted(switches, key=lambda s: (s[0], s[1]))[:surplus]:
-            legs[i] = slow_leg
+    if cheap:
+        legs = [min(o, key=lambda leg: (leg.cost, leg.day_cost, leg.hours, leg.mode.value)) for o in options]
+    else:
+        legs = [o[0] for o in options]
+    lo, hi = _night_bounds(ctx, route)
+    nights = ctx.brief.days - sum(leg.day_cost for leg in legs)
+    if nights > hi:
+        want, count = 1, nights - hi  # too many nights: use more day-costing legs
+    elif nights < lo:
+        want, count = 0, lo - nights  # too few nights: use more same-day legs
+    else:
+        return legs
+    switches: list[tuple[int, int, Leg]] = []
+    for i, o in enumerate(options):
+        alternatives = [leg for leg in o if leg.day_cost == want]
+        if legs[i].day_cost != want and alternatives:
+            alt = min(alternatives, key=lambda leg: (leg.cost, leg.hours, leg.mode.value))
+            switches.append((alt.cost - legs[i].cost, i, alt))
+    for _, i, alt in sorted(switches, key=lambda s: (s[0], s[1]))[:count]:
+        legs[i] = alt
     return legs
 
 
@@ -238,13 +253,30 @@ def _timing_ok(ctx: _Context, stops: list[Stop]) -> bool:
 
 
 def _evaluate(ctx: _Context, route: tuple[str, ...]) -> _Plan | None:
-    """Turn a route into the best itinerary this greedy rule finds, or None."""
-    ctx.evaluations += 1
-    brief, dataset = ctx.brief, ctx.dataset
+    """Turn a route into the best itinerary this greedy rule finds, or None.
 
-    legs = _choose_legs(ctx, route)
-    if legs is None:
-        return None
+    Tries the fast and the cheap leg choices and keeps the better result, so a
+    tight budget can still be met with slower, cheaper legs.
+    """
+    ctx.evaluations += 1
+    best: _Plan | None = None
+    tried: list[list[Leg]] = []
+    for cheap in (False, True):
+        legs = _choose_legs(ctx, route, cheap=cheap)
+        if legs is None:
+            return None
+        if legs in tried:
+            continue
+        tried.append(legs)
+        plan = _plan_with_legs(ctx, route, legs)
+        if plan is not None and (best is None or plan.utility > best.utility):
+            best = plan
+    return best
+
+
+def _plan_with_legs(ctx: _Context, route: tuple[str, ...], legs: list[Leg]) -> _Plan | None:
+    """Allocate nights greedily for a route with fixed legs."""
+    brief, dataset = ctx.brief, ctx.dataset
     nights_available = brief.days - sum(leg.day_cost for leg in legs)
     if nights_available < 0:
         return None
@@ -275,6 +307,10 @@ def _evaluate(ctx: _Context, route: tuple[str, ...]) -> _Plan | None:
     if cost > ctx.budget:
         return None
 
+    # Cheapest night any open stop could take: used to keep enough budget for the nights still to fill.
+    open_costs = [c.nightly_cost for i, c in enumerate(cities) if not fixed[i]]
+    cheapest_night = min(open_costs) if open_costs else 0
+
     while remaining > 0:
         best: tuple[int, int, int, int] | None = None  # (gain, -extra cost, -index, step)
         for i, city in enumerate(cities):
@@ -283,7 +319,8 @@ def _evaluate(ctx: _Context, route: tuple[str, ...]) -> _Plan | None:
             # An endpoint going from 0 nights has to jump straight to its minimum stay.
             step = city.min_nights if nights[i] == 0 else 1
             extra = city.nightly_cost * step
-            if step > remaining or cost + extra > ctx.budget:
+            reserve = (remaining - step) * cheapest_night
+            if step > remaining or cost + extra + reserve > ctx.budget:
                 continue
             n = nights[i]
             gain = ctx.appeal[city.id] * (sum(NIGHT_DECAY[: n + step]) - sum(NIGHT_DECAY[:n]))
