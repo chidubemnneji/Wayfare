@@ -160,7 +160,7 @@ def check_itinerary(brief: Brief, dataset: Dataset, itinerary: Itinerary) -> lis
             errors.append(f"{s.city}: days {s.arrive_day}..{s.arrive_day + s.nights} outside its time windows")
 
     # Locks.
-    nights_at = {}
+    nights_at: dict[str, int] = {}
     for s in stops:
         nights_at[s.city] = nights_at.get(s.city, 0) + s.nights
     for lock in brief.locks:

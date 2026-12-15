@@ -195,10 +195,11 @@ class Dataset(_Model):
         self._cities_by_id = {c.id: c for c in self.cities}
         by_pair: dict[tuple[str, str], list[Leg]] = {}
         nbrs: dict[str, set[str]] = {c.id: set() for c in self.cities}
+        # Runs before the reference check above has rejected bad legs, so be tolerant here.
         for leg in self.legs:
             by_pair.setdefault((leg.a, leg.b), []).append(leg)
-            nbrs[leg.a].add(leg.b)
-            nbrs[leg.b].add(leg.a)
+            nbrs.setdefault(leg.a, set()).add(leg.b)
+            nbrs.setdefault(leg.b, set()).add(leg.a)
         self._legs_by_pair = {k: tuple(v) for k, v in by_pair.items()}
         self._neighbours = {k: tuple(sorted(v)) for k, v in nbrs.items()}
 
