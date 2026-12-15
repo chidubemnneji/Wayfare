@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wayfare"
+version = "0.1.0"
+description = "Offline-first group trip planner and solver framework for multi-city South Asia trips"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.0"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+wayfare = "wayfare.cli:main"
+
+[tool.setuptools]
+packages = ["wayfare", "wayfare.data"]
+
+[tool.setuptools.package-data]
+"wayfare.data" = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
